@@ -19,16 +19,20 @@ PROG_DIR="${SCRIPT_DIR}/../programs"
 py=$(which python)
 custom_chopping=''
 sort_order='decreasing'
+workers=''
+batch_mode=0
 
 FILTER_DOMAINS="${SCRIPT_DIR}/filter_domains.py"
 
-while getopts ":i:m:o:c:s:" opt; do
+while getopts ":i:m:o:c:s:w:b" opt; do
   case $opt in
     i) inputs=$(readlink -f "$OPTARG") ;;
     m) method=$OPTARG ;;
     o) output=$(readlink -f "$OPTARG") ;;
     c) custom_chopping=${OPTARG} ;;
     s) sort_order=${OPTARG} ;;
+    w) workers=${OPTARG} ;;
+    b) batch_mode=1 ;;
     \?)
       echo "Invalid option: -$OPTARG" >&2
       exit 1
@@ -42,7 +46,7 @@ done
 
 # Check if both options are provided
 if [[ -z "${inputs}" || -z "${method}" || -z "${output}" ]]; then
-  echo "Usage: run_segment_afdb.sh -i <structure_directory> -m <merizo/unidoc/chainsaw> -o <output_directory> [-c <chopping>] [-s <increasing/decreasing>]"
+  echo "Usage: run_segment_afdb.sh -i <structure_directory> -m <merizo/unidoc/chainsaw> -o <output_directory> [-c <chopping>] [-s <increasing/decreasing>] [-w <workers>] [-b]"
   exit 1
 fi
 
@@ -53,7 +57,11 @@ fi
 
 case $method in
   "merizo")
-    RUN_SCRIPT="${PROG_DIR}/merizo/predict_afdb.py"
+    if [[ "${batch_mode}" -eq 1 ]]; then
+      RUN_SCRIPT="${PROG_DIR}/merizo/predict_afdb_batched.py"
+    else
+      RUN_SCRIPT="${PROG_DIR}/merizo/predict_afdb.py"
+    fi
     OFFSET_RESI=0
     ;;
   "unidoc")
@@ -82,10 +90,15 @@ if [ "${method}" = "merizo" ] || [ "${method}" = "unidoc" ]; then
     printf '%s\t%s\n' "$(awk '$1 == "ATOM" && substr($0, 13, 4) == " CA " { count++ } END { print count + 0 }' "${pdb}")" "${pdb}"
   done | sort -n$([ "${sort_order}" = "decreasing" ] && printf 'r') | cut -f2- > "${target_list}"
 
+    extra_args=()
+    if [[ -n "${workers}" ]]; then
+        extra_args+=(--workers "${workers}")
+    fi
+
     if [[ ${custom_chopping} == '' ]]; then
-        ${py} "${RUN_SCRIPT}" -l "${target_list}" --out "${output_file}"
+        ${py} "${RUN_SCRIPT}" -l "${target_list}" --out "${output_file}" "${extra_args[@]}"
     else
-        ${py} "${RUN_SCRIPT}" -l "${target_list}" --out "${output_file}" --inherit_chopping "${custom_chopping}"
+        ${py} "${RUN_SCRIPT}" -l "${target_list}" --out "${output_file}" --inherit_chopping "${custom_chopping}" "${extra_args[@]}"
     fi
 
     # Cleanup

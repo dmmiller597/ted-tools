@@ -5,11 +5,20 @@ from operator import itemgetter
 
 from natsort import natsorted
 
-import networkx as nx
+try:
+    import networkx as nx
+except Exception:
+    nx = None
 
 import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.colors as mc
+try:
+    import matplotlib.pyplot as plt
+except Exception:
+    plt = None
+try:
+    import matplotlib.colors as mc
+except Exception:
+    mc = None
 
 import torch
 
@@ -488,3 +497,130 @@ def format_dom_str(dom_cons: torch.tensor, ri: torch.tensor) -> list:
         dom_str.append("_".join(strs))
 
     return ",".join(natsorted(dom_str))
+
+
+import numpy as _np
+from scipy.sparse import csr_matrix as _csr_matrix
+from scipy.sparse.csgraph import connected_components as _cc
+
+def clean_domains(dom_ids: torch.tensor, min_num: int) -> torch.tensor:
+    """Exact CPU equivalent of clean_domains with zero per-residue CUDA syncs."""
+    arr = dom_ids.detach().cpu().tolist()
+    counts = {}
+    for v in arr:
+        if v != 0:
+            counts[v] = counts.get(v, 0) + 1
+    remove_ids = {k for k, c in counts.items() if c < min_num}
+    if remove_ids:
+        for i in range(1, len(arr)):
+            if arr[i] in remove_ids:
+                arr[i] = arr[i - 1]
+    return torch.tensor(arr, dtype=dom_ids.dtype, device=dom_ids.device)
+
+def _assimilate_short_terminal_list(dom_ids, dom_counts, threshold, termini):
+    if termini == "C":
+        dom_counts = dom_counts[::-1]
+        dom_ids = dom_ids[::-1]
+    n = len(dom_ids)
+    # Match: short_seg = dom_counts[:threshold] < threshold; if False in short_seg: dom_ids[:threshold] = dom_ids[threshold]
+    if any(c >= threshold for c in dom_counts[:threshold]):
+        fill = dom_ids[threshold]
+        for i in range(min(threshold, n)):
+            dom_ids[i] = fill
+    if termini == "C":
+        return dom_ids[::-1]
+    return dom_ids
+
+def _get_segment_length_list(dom_ids):
+    n = len(dom_ids)
+    dom_counts = [1] * n
+    counter = 1
+    _idx = 0
+    idx = 0
+    for i, d in enumerate(dom_ids):
+        if i == 0:
+            counter = 1
+            _idx = idx = 0
+        else:
+            if d == dom_ids[i - 1]:
+                counter += 1
+                idx = i
+            else:
+                for j in range(_idx, idx + 1):
+                    dom_counts[j] = counter
+                counter = 0
+                _idx = i
+        if i == n - 1:
+            for j in range(_idx, idx + 1):
+                dom_counts[j] = counter
+    return dom_counts
+
+def clean_singletons(dom_ids: torch.tensor, threshold: int) -> torch.tensor:
+    """Exact CPU equivalent of clean_singletons with zero per-residue CUDA syncs."""
+    arr = dom_ids.detach().cpu().tolist()
+    n = len(arr)
+    if n == 0:
+        return dom_ids
+    dom_counts = _get_segment_length_list(arr)
+    arr = _assimilate_short_terminal_list(arr, dom_counts, threshold, "N")
+    arr = _assimilate_short_terminal_list(arr, dom_counts, threshold, "C")
+
+    short_ndr = [c < threshold for c in dom_counts]
+    non_terminal = [i for i, flag in enumerate(short_ndr) if not flag]
+    if non_terminal:
+        first_nt = non_terminal[0]
+        last_nt = non_terminal[-1]
+        for i in range(first_nt):
+            short_ndr[i] = False
+        for i in range(last_nt, n):
+            short_ndr[i] = False
+
+    true_indices = [i for i, flag in enumerate(short_ndr) if flag]
+    if true_indices:
+        # Match groupby contiguous stretches & torch.median(stretch) (lower median: idx (len-1)//2)
+        s_start = true_indices[0]
+        prev = true_indices[0]
+        stretches = []
+        for x in true_indices[1:]:
+            if x == prev + 1:
+                prev = x
+            else:
+                stretches.append((s_start, prev))
+                s_start = prev = x
+        stretches.append((s_start, prev))
+        for start, end in stretches:
+            length = end - start + 1
+            mid = start + (length - 1) // 2
+            left_val = arr[start - 1]
+            right_val = arr[end + 1]
+            for j in range(start, mid + 1):
+                arr[j] = left_val
+            for j in range(mid, end + 1):
+                arr[j] = right_val
+
+    return torch.tensor(arr, dtype=dom_ids.dtype, device=dom_ids.device)
+
+def separate_components(domain_map, z, domain_ids, distance: float = 8.0):
+    """Exact scipy.sparse.csgraph replacement for nx.intersection + connected_components."""
+    dom_np = domain_ids.detach().cpu().numpy()
+    nz_idx = _np.flatnonzero(dom_np)
+    if nz_idx.size == 0:
+        return torch.zeros_like(domain_ids)
+    dm_np = z.reshape(z.shape[1], z.shape[1]).detach().cpu().numpy()
+    dom_nz = dom_np[nz_idx]
+    dm_nz = dm_np[_np.ix_(nz_idx, nz_idx)]
+    adj = (dom_nz[:, None] == dom_nz[None, :]) & (dm_nz <= distance)
+    n_comp, comp_labels = _cc(_csr_matrix(adj), directed=False, return_labels=True)
+    # Match NetworkX component ordering (ordered by first appearance of node index 0..N-1)
+    remap = _np.empty(n_comp, dtype=_np.int64)
+    seen = {}
+    nxt = 1
+    for c in comp_labels:
+        ci = int(c)
+        if ci not in seen:
+            seen[ci] = nxt
+            remap[ci] = nxt
+            nxt += 1
+    out = _np.zeros(dom_np.shape, dtype=_np.int64)
+    out[nz_idx] = remap[comp_labels]
+    return torch.from_numpy(out).to(dtype=domain_ids.dtype, device=z.device)
