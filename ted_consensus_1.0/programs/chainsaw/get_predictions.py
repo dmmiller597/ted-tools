@@ -692,7 +692,10 @@ def parse_args():
                         help='whether to generate pymol images')
     parser.add_argument('--ss_mod', dest='ss_mod', action='store_true',
                         help='whether to use modified secondary structure feature representation')
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.superbatch <= 0:
+        parser.error('--superbatch must be a positive integer')
+    return args
 
 
 if __name__ == "__main__":
