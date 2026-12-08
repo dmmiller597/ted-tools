@@ -12,7 +12,7 @@ This guide summarizes the model-level and deployment-level optimizations added f
 
 ## 2. Drop-In Usage Inside Nextflow (`segment.sh`)
 
-Existing `segment.sh` calls work unchanged. To enable batched/multi-worker execution on a GPU node, pass `-w <workers>` and `-b`:
+GPU batching requires the [Merizo backend from PR #21](https://github.com/sillitoe/ted-tools/pull/21) and the [Chainsaw backend from PR #19](https://github.com/sillitoe/ted-tools/pull/19) for their respective commands. Enable batching with `-b` and set the worker count with `-w <workers>`. UniDoc uses `-w` with the `TED_VERSION=latest` setup. The `TED_VERSION=1.0` backend runs serially.
 
 ```bash
 # Merizo (1 GPU, 10 CPU workers)
@@ -34,7 +34,7 @@ bash ted_consensus_1.0/scripts/segment.sh -i ./filtered_pdbs -m unidoc -o ./outp
 
 ## 3. Standalone Multi-GPU Batch Runner (`run_batch_multigpu.py`)
 
-To process a directory of 100k-PDB `.zip` chunks directly across all GPUs on a node:
+To process a directory of 100k-PDB `.zip` chunks directly across all GPUs on a node, use the following command. Include `--batch` once both GPU batching backends are installed.
 
 ```bash
 python ted_consensus_1.0/scripts/run_batch_multigpu.py \
@@ -47,5 +47,5 @@ python ted_consensus_1.0/scripts/run_batch_multigpu.py \
 
 - Schedules **largest zips first** (prevents heavy long-protein chunks from landing in the tail).
 - Automatically **work-steals** once either the Merizo or Chainsaw queue drains.
-- Resumes cleanly on restart (skips completed per-chunk TSVs) and atomically concatenates `domain_assignments.{merizo,chainsaw,unidoc}.tsv`.
-MD
+- Resumes from completed per-chunk TSVs and stages archives afresh when their results are incomplete.
+- Exits with an error if any chunk fails. Once all chunks succeed, atomically publishes each final `domain_assignments.{merizo,chainsaw,unidoc}.tsv`.

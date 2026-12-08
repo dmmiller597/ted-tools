@@ -143,10 +143,10 @@ def main():
         out_lines = _run_slice((tasks, args.chain))
     else:
         slices = [(tasks[i::n_workers], args.chain) for i in range(n_workers)]
-        out_lines = []
+        out_lines = [''] * len(tasks)
         with ProcessPoolExecutor(max_workers=n_workers) as ex:
-            for part in ex.map(_run_slice, slices):
-                out_lines.extend(part)
+            for i, part in enumerate(ex.map(_run_slice, slices)):
+                out_lines[i::n_workers] = part
 
     with open(args.outfile, 'w') as fn:
         fn.writelines(out_lines)

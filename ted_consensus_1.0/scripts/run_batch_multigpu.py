@@ -19,6 +19,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -61,7 +62,12 @@ class MultiGPUBatchRunner:
         max_staged: int,
         unidoc_workers: int,
         unidoc_cpuset: str | None,
+        gpu_batch: bool = False,
     ):
+        if max_staged < 1:
+            raise ValueError("max_staged must be at least 1")
+        if not slots:
+            raise ValueError("At least one GPU is required")
         self.out_dir = out_dir
         self.chunks_dir = out_dir / "chunks"
         self.logs_dir = out_dir / "logs"
@@ -70,19 +76,21 @@ class MultiGPUBatchRunner:
         self.max_staged = max_staged
         self.unidoc_workers = unidoc_workers
         self.unidoc_cpuset = unidoc_cpuset
+        self.gpu_batch = gpu_batch
         self.cond = threading.Condition()
+        self.error: Exception | None = None
 
         self.chunks_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.stage_root.mkdir(parents=True, exist_ok=True)
 
-        self.concat_order = sorted(Path(z).name.split(".")[0] for z in zips)
         zips_lptf = sorted(zips, key=lambda z: os.path.getsize(os.path.realpath(z)), reverse=True)
-        self.schedule_order = [Path(z).name.split(".")[0] for z in zips_lptf]
 
         self.chunks = {}
         for z in zips_lptf:
-            cname = Path(z).name.split(".")[0]
+            cname = Path(z).stem
+            if cname in self.chunks:
+                raise ValueError(f"Duplicate chunk ID: {cname}")
             self.chunks[cname] = {
                 "zip": z,
                 "staged": False,
@@ -91,6 +99,8 @@ class MultiGPUBatchRunner:
                 "chainsaw": "done" if (self.chunks_dir / f"{cname}.chainsaw.tsv").exists() else "pending",
                 "unidoc": "done" if (self.chunks_dir / f"{cname}.unidoc.tsv").exists() else "pending",
             }
+        self.schedule_order = list(self.chunks)
+        self.concat_order = sorted(self.chunks)
 
     def _done_all(self, cname: str) -> bool:
         c = self.chunks[cname]
@@ -98,30 +108,37 @@ class MultiGPUBatchRunner:
 
     def _cleanup(self, cname: str) -> None:
         c = self.chunks[cname]
-        if c["staged"] and self._done_all(cname):
-            shutil.rmtree(self.stage_root / cname, ignore_errors=True)
+        if c["staged"] and all(c[model] not in ("pending", "running") for model in ("merizo", "chainsaw", "unidoc")):
+            shutil.rmtree(Path(c["pdb_dir"]).parent)
             c["staged"] = False
             log(f"CLEANED staging for {cname}")
 
-    def prefetcher_loop(self) -> None:
+    def prefetcher_loop(self, stage_dir: Path) -> None:
         for cname in self.schedule_order:
             with self.cond:
                 if self._done_all(cname):
                     continue
-                while sum(1 for x in self.chunks.values() if x["staged"]) >= self.max_staged:
-                    self.cond.wait(timeout=5.0)
+                self.cond.wait_for(
+                    lambda: self.error is not None or
+                    sum(c["staged"] for c in self.chunks.values()) < self.max_staged
+                )
+                if self.error is not None:
+                    return
 
-            cdir = self.stage_root / cname
+            cdir = stage_dir / cname
             pdb_dir = cdir / "pdbs"
-            if not (pdb_dir.exists() and any(pdb_dir.glob("*.pdb"))):
-                shutil.rmtree(cdir, ignore_errors=True)
-                pdb_dir.mkdir(parents=True, exist_ok=True)
-                local_zip = cdir / "chunk.zip"
-                t0 = time.perf_counter()
+            pdb_dir.mkdir(parents=True)
+            local_zip = cdir / "chunk.zip"
+            t0 = time.perf_counter()
+            try:
                 shutil.copy2(self.chunks[cname]["zip"], local_zip)
                 subprocess.run(["unzip", "-q", "-o", str(local_zip), "-d", str(pdb_dir)], check=True)
                 local_zip.unlink(missing_ok=True)
-                log(f"STAGED {cname} in {time.perf_counter() - t0:.1f}s")
+                if not any(pdb_dir.glob("*.pdb")):
+                    raise ValueError("Archive contains no top-level PDB files")
+            except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+                raise RuntimeError(f"Could not stage {self.chunks[cname]['zip']}: {exc}") from exc
+            log(f"STAGED {cname} in {time.perf_counter() - t0:.1f}s")
 
             with self.cond:
                 self.chunks[cname].update(staged=True, pdb_dir=str(pdb_dir))
@@ -139,10 +156,9 @@ class MultiGPUBatchRunner:
         cpuset: str | None = None,
         inherit_chopping: str | None = None,
     ) -> int:
-        work_out = out_tsv.parent / f".work_{out_tsv.stem}"
-        work_out.mkdir(parents=True, exist_ok=True)
-
-        cmd = ["bash", str(SEGMENT_SH), "-i", pdb_dir, "-m", method, "-o", str(work_out), "-w", str(workers)]
+        cmd = ["bash", str(SEGMENT_SH), "-i", pdb_dir, "-m", method]
+        if batch or method == "unidoc":
+            cmd.extend(["-w", str(workers)])
         if batch:
             cmd.append("-b")
         if inherit_chopping:
@@ -157,14 +173,17 @@ class MultiGPUBatchRunner:
         if gpu is not None:
             env["CUDA_VISIBLE_DEVICES"] = str(gpu)
 
-        with open(log_file, "w") as lf:
-            rc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT).returncode
-
-        produced = work_out / f"chopping_{method}.txt"
-        if rc == 0 and produced.exists():
-            os.replace(produced, out_tsv)
-        shutil.rmtree(work_out, ignore_errors=True)
-        return rc
+        with tempfile.TemporaryDirectory(prefix=f".work_{out_tsv.stem}.", dir=out_tsv.parent) as work_out:
+            with open(log_file, "w") as lf:
+                rc = subprocess.run(cmd + ["-o", work_out], env=env, stdout=lf, stderr=subprocess.STDOUT).returncode
+                if rc != 0:
+                    return rc
+                produced = Path(work_out) / f"chopping_{method}.txt"
+                if not produced.is_file():
+                    print(f"Expected output file is missing: {produced}", file=lf)
+                    return 1
+                os.replace(produced, out_tsv)
+        return 0
 
     def gpu_worker_loop(self, slot: dict) -> None:
         gpu = slot["gpu"]
@@ -175,6 +194,8 @@ class MultiGPUBatchRunner:
             picked = None
             with self.cond:
                 while True:
+                    if self.error is not None:
+                        return
                     for model in (primary, secondary):
                         for cname in self.schedule_order:
                             c = self.chunks[cname]
@@ -189,7 +210,7 @@ class MultiGPUBatchRunner:
                     if all(c["merizo"] != "pending" and c["chainsaw"] != "pending" for c in self.chunks.values()):
                         log(f"GPU {gpu} exiting: all GPU work complete")
                         return
-                    self.cond.wait(timeout=5.0)
+                    self.cond.wait()
 
             model, cname, pdb_dir = picked
             out_tsv = self.chunks_dir / f"{cname}.{model}.tsv"
@@ -199,18 +220,20 @@ class MultiGPUBatchRunner:
             t0 = time.perf_counter()
             rc = self._run_segment(
                 model, pdb_dir, out_tsv, log_file,
-                workers=workers, batch=True, gpu=gpu, cpuset=slot["cpuset"],
+                workers=workers, batch=self.gpu_batch, gpu=gpu, cpuset=slot["cpuset"],
             )
             dt = time.perf_counter() - t0
 
             with self.cond:
-                if rc == 0 and out_tsv.exists():
+                if rc == 0:
                     self.chunks[cname][model] = "done"
                     log(f"DONE  GPU {gpu} -> {model.upper()} {cname} in {dt:.1f}s")
-                    self._cleanup(cname)
                 else:
                     self.chunks[cname][model] = "failed"
+                    if model == "merizo" and self.chunks[cname]["unidoc"] == "pending":
+                        self.chunks[cname]["unidoc"] = "skipped"
                     log(f"FAIL  GPU {gpu} -> {model.upper()} {cname} rc={rc} (see {log_file})")
+                self._cleanup(cname)
                 self.cond.notify_all()
 
     def unidoc_loop(self) -> None:
@@ -218,6 +241,8 @@ class MultiGPUBatchRunner:
             picked = None
             with self.cond:
                 while True:
+                    if self.error is not None:
+                        return
                     for cname in self.schedule_order:
                         c = self.chunks[cname]
                         if c["staged"] and c["merizo"] == "done" and c["unidoc"] == "pending":
@@ -226,10 +251,10 @@ class MultiGPUBatchRunner:
                             break
                     if picked:
                         break
-                    if all(c["unidoc"] != "pending" or c["merizo"] == "failed" for c in self.chunks.values()):
+                    if all(c["unidoc"] != "pending" for c in self.chunks.values()):
                         log("UNIDOC exiting: all UniDoc work complete")
                         return
-                    self.cond.wait(timeout=5.0)
+                    self.cond.wait()
 
             cname, pdb_dir = picked
             out_tsv = self.chunks_dir / f"{cname}.unidoc.tsv"
@@ -245,27 +270,41 @@ class MultiGPUBatchRunner:
             dt = time.perf_counter() - t0
 
             with self.cond:
-                if rc == 0 and out_tsv.exists():
+                if rc == 0:
                     self.chunks[cname]["unidoc"] = "done"
                     log(f"DONE  CPU -> UNIDOC {cname} in {dt:.1f}s")
-                    self._cleanup(cname)
                 else:
                     self.chunks[cname]["unidoc"] = "failed"
                     log(f"FAIL  CPU -> UNIDOC {cname} rc={rc} (see {log_file})")
+                self._cleanup(cname)
+                self.cond.notify_all()
+
+    def _run_worker(self, target, *args) -> None:
+        try:
+            target(*args)
+        except Exception as exc:
+            with self.cond:
+                if self.error is None:
+                    self.error = exc
                 self.cond.notify_all()
 
     def run(self) -> None:
         t0 = time.perf_counter()
         log(f"Starting batch: {len(self.schedule_order)} chunks, {len(self.slots)} GPUs, max_staged={self.max_staged}")
-        threads = [
-            threading.Thread(target=self.prefetcher_loop, name="prefetch"),
-            threading.Thread(target=self.unidoc_loop, name="unidoc"),
-            *(threading.Thread(target=self.gpu_worker_loop, args=(s,), name=f"gpu-{s['gpu']}") for s in self.slots),
-        ]
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join()
+        with tempfile.TemporaryDirectory(prefix="ted-stage-", dir=self.stage_root) as stage_dir:
+            threads = [
+                threading.Thread(target=self._run_worker, args=(self.prefetcher_loop, Path(stage_dir)), name="prefetch"),
+                threading.Thread(target=self._run_worker, args=(self.unidoc_loop,), name="unidoc"),
+                *(threading.Thread(target=self._run_worker, args=(self.gpu_worker_loop, s), name=f"gpu-{s['gpu']}")
+                  for s in self.slots),
+            ]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+
+        if self.error is not None:
+            raise RuntimeError(f"Batch worker failed: {self.error}") from self.error
 
         if all(self._done_all(k) for k in self.concat_order):
             log("All chunks complete! Concatenating domain_assignments.{merizo,chainsaw,unidoc}.tsv...")
@@ -279,7 +318,7 @@ class MultiGPUBatchRunner:
                 os.replace(tmp, final)
             log(f"BATCH COMPLETE in {(time.perf_counter() - t0) / 3600:.2f} hours -> {self.out_dir}")
         else:
-            log("Finished with incomplete/failed chunks; re-run the same command to resume.")
+            raise RuntimeError("Finished with incomplete/failed chunks; re-run the same command to resume.")
 
 
 def main():
@@ -288,6 +327,7 @@ def main():
     ap.add_argument("--out-dir", required=True, help="Output directory for per-chunk and final TSVs")
     ap.add_argument("--stage-root", default="/dev/shm/ted_stage", help="Fast local/RAM staging directory")
     ap.add_argument("--gpus", default="0,1,2,3,4,5,6,7", help="Comma-separated GPU IDs to use")
+    ap.add_argument("--batch", action="store_true", help="Use the optional Merizo and Chainsaw GPU batching backends")
     ap.add_argument("--max-staged", type=int, default=10, help="Max chunks staged simultaneously")
     ap.add_argument("--chainsaw-workers", type=int, default=24, help="CPU workers per Chainsaw GPU")
     ap.add_argument("--merizo-workers", type=int, default=10, help="CPU workers per Merizo GPU")
@@ -301,6 +341,10 @@ def main():
         sys.exit(f"No .zip files found in {args.zip_dir}")
 
     gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
+    if not gpus:
+        ap.error("--gpus must specify at least one GPU")
+    if args.max_staged < 1:
+        ap.error("--max-staged must be at least 1")
     cpuset_map = {int(k): v for k, v in json.loads(args.gpu_cpusets).items()} if args.gpu_cpusets else {}
     slots = build_default_slots(gpus, args.chainsaw_workers, args.merizo_workers, cpuset_map)
 
@@ -312,6 +356,7 @@ def main():
         max_staged=args.max_staged,
         unidoc_workers=args.unidoc_workers,
         unidoc_cpuset=args.unidoc_cpuset,
+        gpu_batch=args.batch,
     ).run()
 
 
