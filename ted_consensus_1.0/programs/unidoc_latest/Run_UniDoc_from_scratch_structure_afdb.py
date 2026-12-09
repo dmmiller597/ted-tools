@@ -32,6 +32,10 @@ def _extract_seq_and_filter_pdb(pdb_path: str, chain: str, keep: set[int] | None
     try:
         with open(pdb_path, 'rb') as fin:
             for line in fin:
+                if line.startswith(b'ENDMDL') or (
+                    line.startswith(b'TER') and line[21:22] == chain_b
+                ):
+                    break
                 if line[:6] == b'ATOM  ':
                     if line[21:22] != chain_b:
                         continue
