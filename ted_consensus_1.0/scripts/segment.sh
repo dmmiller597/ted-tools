@@ -19,16 +19,20 @@ PROG_DIR="${SCRIPT_DIR}/../programs"
 py=$(which python)
 custom_chopping=''
 sort_order='decreasing'
+workers=''
+batch_mode=0
 
 FILTER_DOMAINS="${SCRIPT_DIR}/filter_domains.py"
 
-while getopts ":i:m:o:c:s:" opt; do
+while getopts ":i:m:o:c:s:w:b" opt; do
   case $opt in
     i) inputs=$(readlink -f "$OPTARG") ;;
     m) method=$OPTARG ;;
     o) output=$(readlink -f "$OPTARG") ;;
     c) custom_chopping=${OPTARG} ;;
     s) sort_order=${OPTARG} ;;
+    w) workers=${OPTARG} ;;
+    b) batch_mode=1 ;;
     \?)
       echo "Invalid option: -$OPTARG" >&2
       exit 1
@@ -42,7 +46,7 @@ done
 
 # Check if both options are provided
 if [[ -z "${inputs}" || -z "${method}" || -z "${output}" ]]; then
-  echo "Usage: run_segment_afdb.sh -i <structure_directory> -m <merizo/unidoc/chainsaw> -o <output_directory> [-c <chopping>] [-s <increasing/decreasing>]"
+  echo "Usage: run_segment_afdb.sh -i <structure_directory> -m <merizo/unidoc/chainsaw> -o <output_directory> [-c <chopping>] [-s <increasing/decreasing>] [-w <workers>] [-b]"
   exit 1
 fi
 
@@ -94,7 +98,14 @@ if [ "${method}" = "merizo" ] || [ "${method}" = "unidoc" ]; then
     fi
 
 elif [ "${method}" = "chainsaw" ]; then
-  ${py} "${RUN_SCRIPT}" --structure_directory "${inputs}" -o "${output_file}" --append --sort_order "${sort_order}"
+  extra_args=()
+  if [[ -n "${workers}" ]]; then
+    extra_args+=(--workers "${workers}")
+  fi
+  if [[ "${batch_mode}" -eq 1 ]]; then
+    extra_args+=(--batch)
+  fi
+  ${py} "${RUN_SCRIPT}" --structure_directory "${inputs}" -o "${output_file}" --append --sort_order "${sort_order}" "${extra_args[@]}"
 fi
 
 # Filter choppings to remove small segments and single-residue domains
