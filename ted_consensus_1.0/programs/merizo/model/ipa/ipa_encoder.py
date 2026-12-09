@@ -1,13 +1,13 @@
+import math
 from torch import nn
 
 from .nndef_ipa import InvariantPointAttention, StructureModuleTransition
-from .nndef_ipa_primitives import LayerNorm, Linear
+from .nndef_ipa_primitives import LayerNorm, Linear, permute_final_dims
+
 
 class ipa_block(nn.Module):
     def __init__(self):
         super().__init__()
-
-        # ---- IPA config ----
         self.c_s = 512
         self.c_z = 32
         self.c_ipa = 512
@@ -41,20 +41,21 @@ class ipa_block(nn.Module):
             self.dropout_rate
         )
 
-    def forward(
-        self, s, z, rigids, mask=None):
-
+    def forward(self, s, z, rigids, mask=None):
         s = self.layer_norm_s(s)
         s = self.linear_in(s)
-        
         z = self.layer_norm_z(z)
-            
-        mask = s.new_ones(s.shape[:-1]) if mask is None else mask
+
+        # Precompute z-dependent pair bias once across all 6 weight-tied IPA blocks
+        b_bias = math.sqrt(1.0 / 3) * permute_final_dims(self.ipa.linear_b(z), (2, 0, 1))
+        if mask is not None:
+            sq_mask = mask.unsqueeze(-1) * mask.unsqueeze(-2)
+            sq_mask = (self.ipa.inf * (sq_mask - 1)).unsqueeze(-3)
+            b_bias = b_bias + sq_mask
 
         for _ in range(self.no_blocks):
-            s_, attn = self.ipa(s=s, z=z, r=rigids, mask=mask)
-            
-            s = s + s_  # [*, N, C_s]
+            s_, attn = self.ipa(s=s, z=z, r=rigids, mask=mask, precomputed_b=b_bias)
+            s = s + s_
             s = self.ipa_dropout(s)
             s = self.layer_norm_ipa(s)
             s = self.transition(s)

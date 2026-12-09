@@ -55,9 +55,18 @@ if [[ "${sort_order}" != "increasing" && "${sort_order}" != "decreasing" ]]; the
   exit 1
 fi
 
+if [[ -n "${workers}" && ( "${method}" != "merizo" || "${batch_mode}" -ne 1 ) ]]; then
+  echo "-w requires -m merizo -b" >&2
+  exit 1
+fi
+
 case $method in
   "merizo")
-    RUN_SCRIPT="${PROG_DIR}/merizo/predict_afdb.py"
+    if [[ "${batch_mode}" -eq 1 ]]; then
+      RUN_SCRIPT="${PROG_DIR}/merizo/predict_afdb_batched.py"
+    else
+      RUN_SCRIPT="${PROG_DIR}/merizo/predict_afdb.py"
+    fi
     OFFSET_RESI=0
     ;;
   "unidoc")
@@ -86,10 +95,15 @@ if [ "${method}" = "merizo" ] || [ "${method}" = "unidoc" ]; then
     printf '%s\t%s\n' "$(awk '$1 == "ATOM" && substr($0, 13, 4) == " CA " { count++ } END { print count + 0 }' "${pdb}")" "${pdb}"
   done | sort -n$([ "${sort_order}" = "decreasing" ] && printf 'r') | cut -f2- > "${target_list}"
 
+    extra_args=()
+    if [[ -n "${workers}" ]]; then
+        extra_args+=(--workers "${workers}")
+    fi
+
     if [[ ${custom_chopping} == '' ]]; then
-        ${py} "${RUN_SCRIPT}" -l "${target_list}" --out "${output_file}"
+        ${py} "${RUN_SCRIPT}" -l "${target_list}" --out "${output_file}" "${extra_args[@]}"
     else
-        ${py} "${RUN_SCRIPT}" -l "${target_list}" --out "${output_file}" --inherit_chopping "${custom_chopping}"
+        ${py} "${RUN_SCRIPT}" -l "${target_list}" --out "${output_file}" --inherit_chopping "${custom_chopping}" "${extra_args[@]}"
     fi
 
     # Cleanup
