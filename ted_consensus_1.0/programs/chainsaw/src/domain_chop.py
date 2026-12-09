@@ -168,14 +168,25 @@ class PairwiseDomainPredictor(nn.Module):
         return domain_preds, uncertainty_list
 
     @torch.no_grad()
-    def predict(self, x, return_pairwise=True):
+    def predict_network(self, x):
+        """Run the neural network (including any recycles) and return `(y_pred, x)`."""
         x = x.to(self.device)
-        for i in range(self.max_recycles):
+        for _ in range(self.max_recycles):
             x = self.recycle_predict(x)
         y_pred = self.predict_pairwise(x)
+        return y_pred, x
+
+    def assign_domains(self, y_pred, x):
+        """Assign domains from pairwise probabilities and optionally post-process."""
         domain_dicts, uncertainty = self.domains_from_pairwise(y_pred)
         if self.post_process_domains:
-            domain_dicts = self.post_process(domain_dicts, x) # todo move this to domains from pairwise function
+            domain_dicts = self.post_process(domain_dicts, x)
+        return domain_dicts, uncertainty
+
+    @torch.no_grad()
+    def predict(self, x, return_pairwise=True):
+        y_pred, x = self.predict_network(x)
+        domain_dicts, uncertainty = self.assign_domains(y_pred, x)
         if return_pairwise:
             return y_pred, domain_dicts, uncertainty
         else:

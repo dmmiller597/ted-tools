@@ -127,6 +127,13 @@ if [ "${method}" = "merizo" ] || [ "${method}" = "unidoc" ]; then
     fi
 
 elif [ "${method}" = "chainsaw" ]; then
+  extra_args=()
+  if [[ -n "${workers}" ]]; then
+    extra_args+=(--workers "${workers}")
+  fi
+  if [[ "${batch_mode}" -eq 1 ]]; then
+    extra_args+=(--batch)
+  fi
   ${py} "${RUN_SCRIPT}" --structure_directory "${inputs}" -o "${output_file}" --append --sort_order "${sort_order}" "${extra_args[@]}"
 fi
 

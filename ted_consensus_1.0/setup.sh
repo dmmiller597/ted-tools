@@ -134,9 +134,12 @@ else
     find . -type f ! -name 'stride.tgz' -delete
     # Extract the contents of stride.tgz
     tar -zxf stride.tgz
-    # Compile stride
-    echo "Compiling stride for MacOS..."
-    make
+    # Chainsaw and UniDoc only read STRIDE's secondary-structure records (LOC/ASG SS);
+    # skipping solvent-accessibility calculation halves STRIDE runtime with identical SS output.
+    sed -i.orig 's/Cmd->ExposedArea       = YES;/Cmd->ExposedArea       = NO;/' stride.c
+    # Compile stride (-std=gnu17 for GCC 15+ compatibility)
+    echo "Compiling stride..."
+    make CC="gcc -O2 -std=gnu17"
     chmod +x stride
 
     echo "Copying compiled stride to unidoc bin directory..."
