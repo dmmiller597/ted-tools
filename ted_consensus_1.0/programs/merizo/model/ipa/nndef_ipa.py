@@ -115,7 +115,8 @@ class InvariantPointAttention(nn.Module):
         s: torch.Tensor,
         z: torch.Tensor,
         r: Rigid,
-        mask: torch.Tensor,
+        mask: torch.Tensor = None,
+        precomputed_b: torch.Tensor = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -177,51 +178,49 @@ class InvariantPointAttention(nn.Module):
             kv_pts, [self.no_qk_points, self.no_v_points], dim=-2
         )
 
+
         ##########################
         # Compute attention scores
         ##########################
-
         q = self.rotary_emb.rotate_queries_or_keys(q)
         k = self.rotary_emb.rotate_queries_or_keys(k)
 
-        # [*, H, N_res, N_res]
-        a = torch.matmul(
-            permute_final_dims(q, (1, 0, 2)),  # [*, H, N_res, C_hidden]
-            permute_final_dims(k, (1, 2, 0)),  # [*, H, C_hidden, N_res]
-        )
-        
-        # If alibi, then don't scale by sqrt(d)
-        a *= math.sqrt(1.0 / (3 * self.c_hidden))
-            
-        # [*, N_res, N_res, H]
-        b = self.linear_b(z)
-        a += (math.sqrt(1.0 / 3) * permute_final_dims(b, (2, 0, 1)))
-
-        # [*, N_res, N_res, H, P_q, 3]
-        pt_att = q_pts.unsqueeze(-4) - k_pts.unsqueeze(-5)
-        pt_att = pt_att ** 2
-
-        # [*, N_res, N_res, H, P_q]
-        pt_att = sum(torch.unbind(pt_att, dim=-1))
-        head_weights = self.softplus(self.head_weights).view(
-            *((1,) * len(pt_att.shape[:-2]) + (-1, 1))
-        )
-        head_weights = head_weights * math.sqrt(
-            1.0 / (3 * (self.no_qk_points * 9.0 / 2))
-        )
-        pt_att = pt_att * head_weights
-
-        # [*, N_res, N_res, H]
-        pt_att = torch.sum(pt_att, dim=-1) * (-0.5)
-        # [*, N_res, N_res]
-        square_mask = mask.unsqueeze(-1) * mask.unsqueeze(-2)
-        square_mask = self.inf * (square_mask - 1)
+        # [*, H, N_res, C_hidden]
+        q_h = q.transpose(-2, -3)
+        k_h = k.transpose(-2, -3)
+        v_h = v.transpose(-2, -3)
 
         # [*, H, N_res, N_res]
-        pt_att = permute_final_dims(pt_att, (2, 0, 1))
-        a = a + pt_att
+        a = torch.matmul(q_h, k_h.transpose(-1, -2))
+        a.mul_(math.sqrt(1.0 / (3 * self.c_hidden)))
 
-        a = a + square_mask.unsqueeze(-3)
+        if precomputed_b is not None:
+            a = a + precomputed_b
+        else:
+            b = self.linear_b(z)
+            a = a + (math.sqrt(1.0 / 3) * permute_final_dims(b, (2, 0, 1)))
+            if mask is not None:
+                square_mask = mask.unsqueeze(-1) * mask.unsqueeze(-2)
+                square_mask = self.inf * (square_mask - 1)
+                a = a + square_mask.unsqueeze(-3)
+
+        # Exact algebraic identity: sum_p ||q_p - k_p||^2 = ||Q||^2 + ||K||^2 - 2 Q @ K^T
+        # Avoids allocating giant [*, N, N, H, P_q, 3] 6D tensor!
+        batch_dims = q_pts.shape[:-4]
+        n_res = q_pts.shape[-4]
+        # Center coordinates per-batch to eliminate FP32 catastrophic cancellation in ||q||^2 + ||k||^2 - 2 q.k
+        center = k_pts.mean(dim=(-4, -2), keepdim=True)
+        q_c = q_pts - center
+        k_c = k_pts - center
+        q_flat = q_c.transpose(-3, -4).reshape(*batch_dims, self.no_heads, n_res, self.no_qk_points * 3)
+        k_flat = k_c.transpose(-3, -4).reshape(*batch_dims, self.no_heads, n_res, self.no_qk_points * 3)
+        q_sq = (q_flat * q_flat).sum(dim=-1, keepdim=True)
+        k_sq = (k_flat * k_flat).sum(dim=-1).unsqueeze(-2)
+        dist_sq = q_sq + k_sq - 2.0 * torch.matmul(q_flat, k_flat.transpose(-1, -2))
+
+        head_weights = self.softplus(self.head_weights).view(*((1,) * len(batch_dims)), self.no_heads, 1, 1)
+        head_weights = head_weights * (-0.5 * math.sqrt(1.0 / (3 * (self.no_qk_points * 9.0 / 2))))
+        a = a + dist_sq * head_weights
 
         a = self.softmax(a)
         attn_map = a
@@ -229,51 +228,29 @@ class InvariantPointAttention(nn.Module):
         ################
         # Compute output
         ################
-        # [*, N_res, H, C_hidden]
-        o = torch.matmul(
-            a, v.transpose(-2, -3).to(dtype=a.dtype)
-        ).transpose(-2, -3)
-
-        # [*, N_res, H * C_hidden]
+        o = torch.matmul(a, v_h.to(dtype=a.dtype)).transpose(-2, -3)
         o = flatten_final_dims(o, 2)
 
-        # As DeepMind explains, this manual matmul ensures that the operation
-        # happens in float32.
-        # [*, H, 3, N_res, P_v]
-        o_pt = torch.sum(
-            (
-                a[..., None, :, :, None]
-                * permute_final_dims(v_pts, (1, 3, 0, 2))[..., None, :, :]
-            ),
-            dim=-2,
-        )
-
-        # [*, N_res, H, P_v, 3]
-        o_pt = permute_final_dims(o_pt, (2, 0, 3, 1))
+        # Exact matmul for point values: avoids [*, H, 3, N, N, P_v] 6D tensor!
+        v_flat = v_pts.transpose(-3, -4).reshape(*batch_dims, self.no_heads, n_res, self.no_v_points * 3)
+        o_pt = torch.matmul(a.float(), v_flat.float()).reshape(
+            *batch_dims, self.no_heads, n_res, self.no_v_points, 3
+        ).transpose(-3, -4)
         o_pt = r[..., None, None].invert_apply(o_pt)
 
-        # [*, N_res, H * P_v]
         o_pt_norm = flatten_final_dims(
-            torch.sqrt(torch.sum(o_pt ** 2, dim=-1) + self.eps), 2
+            torch.sqrt(torch.sum(o_pt * o_pt, dim=-1) + self.eps), 2
         )
-
-        # [*, N_res, H * P_v, 3]
         o_pt = o_pt.reshape(*o_pt.shape[:-3], -1, 3)
-        
+
         s_out = self.hidden_out(o)
-        
-        # [*, N_res, H, C_z]
+
         o_pair = torch.matmul(a.transpose(-2, -3), z.to(dtype=a.dtype))
-
-        # [*, N_res, H * C_z]
         o_pair = flatten_final_dims(o_pair, 2)
-        
-        s_out += self.pair_out(o_pair)
+        s_out = s_out + self.pair_out(o_pair)
 
-        s_out += self.points_out(
-            torch.cat([*torch.unbind(o_pt, dim=-1)], dim=-1))
-        
-        s_out += self.points_norm_out(o_pt_norm)
-        s = s_out
-
-        return s, attn_map
+        s_out = s_out + self.points_out(
+            torch.cat((o_pt[..., 0], o_pt[..., 1], o_pt[..., 2]), dim=-1).to(dtype=s_out.dtype)
+        )
+        s_out = s_out + self.points_norm_out(o_pt_norm.to(dtype=s_out.dtype))
+        return s_out, attn_map
