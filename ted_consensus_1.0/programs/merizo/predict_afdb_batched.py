@@ -536,8 +536,10 @@ def main():
     t_gpu_tot = 0.0
 
     # Use TWO separate tiny pools (load_pool & post_pool) so load_sb & post_sb NEVER contend on Pool._inqueue!
-    n_load = max(2, args.workers // 2)
-    n_post = max(2, args.workers - n_load)
+    if args.workers < 2:
+        ap.error("--workers must be at least 2 (one load and one post worker)")
+    n_load = args.workers // 2
+    n_post = args.workers - n_load
     with ctx.Pool(n_load) as load_pool, ctx.Pool(n_post) as post_pool, ThreadPoolExecutor(max_workers=2) as coord:
         def load_sb(sb_paths):
             return list(load_pool.imap(_load_one, sb_paths, chunksize=32))
