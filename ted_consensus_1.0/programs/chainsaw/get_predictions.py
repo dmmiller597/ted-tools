@@ -398,7 +398,7 @@ def _run_directory_parallel(
     superbatches: list[list[str]] = []
     i = 0
     while i < len(pending_entries):
-        L0 = pending_entries[i][1]
+        L0 = max(nres for _, nres in pending_entries[i : i + superbatch])
         sb = superbatch if L0 <= 450 else (min(superbatch, 1000) if L0 <= 800 else min(superbatch, 400))
         superbatches.append([p for p, _ in pending_entries[i : i + sb]])
         i += sb
