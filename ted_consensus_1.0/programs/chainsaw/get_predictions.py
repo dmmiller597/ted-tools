@@ -324,10 +324,13 @@ def _prep_worker(pdb_path: str, renumber_pdbs: bool, ss_mod: bool, add_recycling
 
 def _decode_worker(task) -> tuple[PredictionResult, Optional[str]]:
     pdb_path, sequence_md5, nres, y_np, ss_u8 = task
-    # post_process only inspects channels 1 (helix) and 2 (strand); reconstruct float32 (1, 3, L, L)
-    x3 = np.zeros((1, 3, nres, nres), dtype=np.float32)
-    x3[0, 1:3] = ss_u8
-    dd, unc = _WORKER_MODEL.assign_domains(torch.from_numpy(y_np), torch.from_numpy(x3))
+    ss_mod = getattr(_WORKER_MODEL, "ss_mod", False)
+    features = np.zeros((1, 5 if ss_mod else 3, nres, nres), dtype=np.float32)
+    features[0, 1:3] = ss_u8
+    if ss_mod:
+        features[0, 3] = featurisers.make_boundary_matrix(features[0, 1])
+        features[0, 4] = featurisers.make_boundary_matrix(features[0, 2])
+    dd, unc = _WORKER_MODEL.assign_domains(torch.from_numpy(y_np), torch.from_numpy(features))
     return _make_result(pdb_path, sequence_md5, nres, dd, unc), None
 
 
@@ -413,19 +416,22 @@ def _run_directory_parallel(
         def prep_sb(sb_paths):
             return list(prep_pool.imap(prep_fn, sb_paths, chunksize=16))
 
-        def dec_sb(dtasks):
-            return list(dec_pool.imap(_decode_worker, dtasks, chunksize=16))
+        def dec_sb(dtasks, null_slots):
+            decoded = dec_pool.imap(_decode_worker, dtasks, chunksize=16)
+            return [next(decoded) if slot is None else slot for slot in null_slots]
 
         fut_prep = coord.submit(prep_sb, superbatches[0]) if superbatches else None
         fut_dec = None
-        prev_nulls: list[tuple[PredictionResult, str]] = []
 
         for idx in range(len(superbatches)):
             prepped = fut_prep.result()
             fut_prep = coord.submit(prep_sb, superbatches[idx + 1]) if idx + 1 < len(superbatches) else None
 
             valid_items = [item for item in prepped if item.null_result is None]
-            cur_nulls = [(item.null_result, item.missing_ca_error) for item in prepped if item.null_result is not None]
+            null_slots = [
+                (item.null_result, item.missing_ca_error) if item.null_result is not None else None
+                for item in prepped
+            ]
 
             y_out = _run_gpu_superbatch(model, valid_items, batch=batch) if valid_items else []
             if model.device.type == 'cuda':
@@ -445,19 +451,12 @@ def _run_directory_parallel(
             del prepped, valid_items, y_out
 
             if fut_dec is not None:
-                for res, err in fut_dec.result():
-                    yield res, err
-                for null_res, err in prev_nulls:
-                    yield null_res, err
+                yield from fut_dec.result()
 
-            fut_dec = coord.submit(dec_sb, dec_tasks)
-            prev_nulls = cur_nulls
+            fut_dec = coord.submit(dec_sb, dec_tasks, null_slots)
 
         if fut_dec is not None:
-            for res, err in fut_dec.result():
-                yield res, err
-            for null_res, err in prev_nulls:
-                yield null_res, err
+            yield from fut_dec.result()
 
 
 def write_csv_results(csv_writer, prediction_results: List[PredictionResult]):
@@ -522,6 +521,7 @@ def main(args):
         )
 
         pending_entries: list[tuple[str, int]] = []
+        scheduled_ids: set[str] = set()
         for fname, pdb_path, nres in entries:
             chain_id = Path(fname).stem
             if prediction_results_file.has_result_for_chain_id(chain_id):
@@ -531,7 +531,11 @@ def main(args):
                 LOG.warning(f"Failed to find model file {pdb_path} (skipping)")
                 skipped_file_count += 1
                 continue
+            if chain_id in scheduled_ids:
+                LOG.info(f"Skipping file {fname} (chain ID '{chain_id}' already scheduled)")
+                continue
             pending_entries.append((pdb_path, nres))
+            scheduled_ids.add(chain_id)
 
         if (args.workers > 1 or args.batch) and pending_entries:
             t0 = time.time()

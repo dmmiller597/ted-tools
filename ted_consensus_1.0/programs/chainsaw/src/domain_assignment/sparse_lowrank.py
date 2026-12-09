@@ -57,22 +57,23 @@ def greedy_V(Y, N_iters=3, K_init=4, cost_type="mse"):
     """
     Y = (Y + Y.T) / 2  # required for consistency with model_v1
     D = Y.shape[0]
-    work_dtype = np.result_type(np.uint8, Y.dtype)
-    # NumPy scalar promotion: 2 * <float32 scalar> is float64 in NumPy 1.x, float32 in NumPy 2.x.
-    scalar_dtype = (2 * work_dtype.type(1)).dtype
-
-    Y_sq = Y ** 2
+    # The original assignment matrix used native integers, which promote float32 residuals to float64.
+    work_dtype = np.result_type(np.int_, Y.dtype)
+    Y_sq = np.square(Y, dtype=work_dtype, order="C")
     if cost_type == "mse":
         loss = Y_sq.sum()  # initial loss for V_hat = 0
     elif cost_type == "nll":
-        loss = nll_loss(np.zeros((D, K_init), dtype=np.uint8), Y)
+        loss = nll_loss(np.zeros((D, K_init), dtype=int), Y)
     else:
         raise ValueError(cost_type)
 
-    one = np.uint8(1)  # uint8 scalar preserves upstream NumPy promotion rules
-    # Per-residue loss contributions when unassigned vs assigned (diagonal term: (1 - Y[d, d])^2).
-    null = 2 * Y_sq.sum(axis=1).astype(scalar_dtype) - np.diagonal(Y).astype(scalar_dtype) ** 2
-    diag_assigned = (one - np.diagonal(Y)).astype(scalar_dtype) ** 2
+    # The original NULL comparison used Y's dtype, but updating the loss used the integer assignment row.
+    null_cost = [null_mse_loss_at_residue(Y, d) for d in range(D)]
+    empty_row_sums = Y_sq.sum(axis=1)
+    del Y_sq
+    diagonal = np.diagonal(Y)
+    empty_cost = [2 * empty_row_sums[d] - (np.int_(0) - diagonal[d]) ** 2 for d in range(D)]
+    assigned_diagonal = [(np.int_(1) - value) ** 2 for value in diagonal]
 
     K_max = K_init
     labels = np.full(D, -1, dtype=np.int64)  # cluster of each residue, -1 = unassigned
@@ -81,26 +82,26 @@ def greedy_V(Y, N_iters=3, K_init=4, cost_type="mse"):
 
     for _ in range(N_iters):
         for d in range(D):
-            Yd = Y[d]
             current = labels[d]
             # Row d of V_hat @ V_hat.T if d were placed in cluster k: current members of k, plus d.
             members[:, d] = 1
-            np.subtract(members, Yd, out=buf)
+            np.subtract(members, Y[d], dtype=work_dtype, out=buf)
             np.multiply(buf, buf, out=buf)
-            cost = 2 * buf.sum(axis=1).astype(scalar_dtype) - diag_assigned[d]
+            cost = 2 * buf.sum(axis=1) - assigned_diagonal[d]
             members[:, d] = 0  # restore candidate column and clear d from its previous cluster before reassigning
 
-            loss_minus_d = loss - (cost[current] if current >= 0 else null[d])
-            L0 = loss_minus_d + null[d]
-            L_opt = loss_minus_d + cost
+            loss_minus_d = loss - (cost[current] if current >= 0 else empty_cost[d])
+            L0 = loss_minus_d + null_cost[d]
+            candidate_losses = loss_minus_d + cost
+            L_opt = candidate_losses.astype(np.float64, copy=False)
             z = np.argmin(L_opt)
             if L_opt[z] < L0:
                 labels[d] = z
                 members[z, d] = 1
-                loss = L_opt[z]
+                loss = candidate_losses[z]
             else:
                 labels[d] = -1
-                loss = L0
+                loss = loss_minus_d + empty_cost[d]
 
             if z == K_max - 1:
                 # Expand room for extra potential clusters (note: a cluster emptied in a later sweep is not reclaimed).
