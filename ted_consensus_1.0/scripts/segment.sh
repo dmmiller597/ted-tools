@@ -55,6 +55,11 @@ if [[ "${sort_order}" != "increasing" && "${sort_order}" != "decreasing" ]]; the
   exit 1
 fi
 
+if [[ -n "${workers}" && ( "${method}" != "merizo" || "${batch_mode}" -ne 1 ) ]]; then
+  echo "-w requires -m merizo -b" >&2
+  exit 1
+fi
+
 case $method in
   "merizo")
     if [[ "${batch_mode}" -eq 1 ]]; then

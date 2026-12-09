@@ -141,8 +141,8 @@ def _load_one(pdb_path: str):
         r_np = r_t.numpy().astype(np.float32, copy=False)  # [L, 3, 3]
         t_np = t_t.numpy().astype(np.float32, copy=False)  # [L, 3]
         return (seq_np, r_np, t_np, ri_np, md5, Path(pdb_path).stem, int(seq_np.shape[0]))
-    except Exception:
-        return None
+    except Exception as exc:
+        raise RuntimeError(f"Failed to load features for {pdb_path}: {exc}") from exc
 
 
 def _post_one(args):
@@ -175,6 +175,15 @@ def _post_one(args):
 
 def _patch_sdpa_attention(net: pm.Merizo) -> None:
     """Replace eager q@k.T + softmax + @v in MaskTransformer blocks with fused FP32 SDPA (scale=1.0)."""
+    # PyTorch 2.0.1 lacks the scale keyword. Probe once on CPU before patching the blocks.
+    probe = torch.zeros((1, 1, 1, 1))
+    try:
+        F.scaled_dot_product_attention(probe, probe, probe, scale=1.0)
+    except TypeError:
+        scale_kwargs = {}
+    else:
+        scale_kwargs = {"scale": 1.0}
+
     for blk in net.decoder_head.blocks:
         attn = blk.attn
         def make_sdpa_fwd(mod):
@@ -187,7 +196,9 @@ def _patch_sdpa_attention(net: pm.Merizo) -> None:
                 )
                 q, k, v = qkv[0], qkv[1], qkv[2]
                 # Original Merizo disables 1/sqrt(d) scaling ("attn = qk # alibi disables the scaling")
-                out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0, scale=1.0)
+                if not scale_kwargs:
+                    q = q * math.sqrt(q.size(-1))  # Cancel the default scale on PyTorch 2.0.1.
+                out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0, **scale_kwargs)
                 out = out.transpose(1, 2).reshape(B, N, C)
                 out = mod.proj(out)
                 return out, None
@@ -355,7 +366,29 @@ def make_length_batches(indices_and_lens: list[tuple[int, int]]):
     return batches
 
 
-def run_superbatch_gpu(net: pm.Merizo, feats, device: torch.device):
+def _forward_with_oom_retry(net, items, device, get_cpu_model):
+    try:
+        return batched_network_forward(net, items, device)
+    except torch.cuda.OutOfMemoryError:
+        if device.type != "cuda":
+            raise
+    # Leaving the handler releases the failed forward's traceback before clearing the cache.
+    torch.cuda.empty_cache()
+
+    outputs = []
+    for item in items:
+        try:
+            outputs.append(batched_network_forward(net, [item], device)[0])
+            continue
+        except torch.cuda.OutOfMemoryError:
+            pass
+        torch.cuda.empty_cache()
+        print(f"CUDA out of memory for {len(item[0])} residues; retrying on CPU", file=sys.stderr)
+        outputs.append(batched_network_forward(get_cpu_model(), [item], torch.device("cpu"))[0])
+    return outputs
+
+
+def run_superbatch_gpu(net: pm.Merizo, feats, device: torch.device, get_cpu_model):
     N = len(feats)
     dom_ids_arr = [None] * N
     conf_res_arr = [None] * N
@@ -365,11 +398,7 @@ def run_superbatch_gpu(net: pm.Merizo, feats, device: torch.device):
     with torch.no_grad():
         for bidx in batches1:
             items = [(feats[i][0], feats[i][1], feats[i][2]) for i in bidx]
-            try:
-                outs = batched_network_forward(net, items, device)
-            except torch.cuda.OutOfMemoryError:
-                torch.cuda.empty_cache()
-                outs = [batched_network_forward(net, [it], device)[0] for it in items]
+            outs = _forward_with_oom_retry(net, items, device, get_cpu_model)
             for i, (d_np, c_np) in zip(bidx, outs):
                 dom_ids_arr[i] = d_np
                 conf_res_arr[i] = c_np
@@ -391,11 +420,7 @@ def run_superbatch_gpu(net: pm.Merizo, feats, device: torch.device):
             for i in bidx:
                 m = p2_masks[i]
                 items.append((feats[i][0][m], feats[i][1][m], feats[i][2][m]))
-            try:
-                outs = batched_network_forward(net, items, device)
-            except torch.cuda.OutOfMemoryError:
-                torch.cuda.empty_cache()
-                outs = [batched_network_forward(net, [it], device)[0] for it in items]
+            outs = _forward_with_oom_retry(net, items, device, get_cpu_model)
             for i, (dr_np, dc_np) in zip(bidx, outs):
                 m = p2_masks[i]
                 dom_ids_arr[i][m] = dr_np
@@ -428,11 +453,7 @@ def run_superbatch_gpu(net: pm.Merizo, feats, device: torch.device):
                 for ti in bidx:
                     pi, _, dm, _ = tasks[ti]
                     items.append((feats[pi][0][dm], feats[pi][1][dm], feats[pi][2][dm]))
-                try:
-                    outs = batched_network_forward(net, items, device)
-                except torch.cuda.OutOfMemoryError:
-                    torch.cuda.empty_cache()
-                    outs = [batched_network_forward(net, [it], device)[0] for it in items]
+                outs = _forward_with_oom_retry(net, items, device, get_cpu_model)
                 for ti, (d_new, c_new) in zip(bidx, outs):
                     pi, ki, dm, _ = tasks[ti]
                     ndoms_ = int(np.unique(d_new[d_new != 0]).size)
@@ -451,6 +472,17 @@ def run_superbatch_gpu(net: pm.Merizo, feats, device: torch.device):
     return post_tasks
 
 
+def _load_model(device: torch.device):
+    net = pm.Merizo().to(device)
+    net.load_state_dict(
+        pm.read_split_weight_files(os.path.join(SCRIPT_DIR, "weights")),
+        strict=True,
+    )
+    net.eval()
+    _patch_sdpa_attention(net)
+    return net
+
+
 def main():
     ap = argparse.ArgumentParser(description="Optimized batched TED v0.1.2 Merizo (pure FP32).")
     ap.add_argument("-l", "--list", dest="target_list", help="Text file with one PDB path per line")
@@ -458,10 +490,13 @@ def main():
     ap.add_argument("--out", "-o", required=True, help="Output 6-column TED TSV path")
     ap.add_argument("--workers", type=int, default=10, help="Total CPU workers (split load/post)")
     ap.add_argument("--superbatch", type=int, default=4000, help="Structures per pipelined superbatch")
+    ap.add_argument("--inherit_chopping", help="Accepted for compatibility and ignored, as in predict_afdb.py")
     args = ap.parse_args()
 
     if bool(args.target_list) == bool(args.pdb_dir):
         ap.error("Provide exactly one of -l/--list or --pdb-dir")
+    if args.superbatch <= 0:
+        ap.error("--superbatch must be a positive integer")
 
     t_wall0 = time.perf_counter()
     torch.set_num_threads(1)
@@ -477,19 +512,22 @@ def main():
     paths = [e[0] for e in entries]
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    net = pm.Merizo().to(device)
-    net.load_state_dict(
-        pm.read_split_weight_files(os.path.join(SCRIPT_DIR, "weights")),
-        strict=True,
-    )
-    net.eval()
-    _patch_sdpa_attention(net)
+    net = _load_model(device)
+    cpu_net = None
+
+    def get_cpu_model():
+        nonlocal cpu_net
+        if cpu_net is None:
+            cpu_net = _load_model(torch.device("cpu"))
+        return cpu_net
 
     superbatches = []
     i = 0
     while i < len(paths):
         L0 = entries[i][1]
-        sb = args.superbatch if L0 <= 450 else (2500 if L0 <= 800 else 1000)
+        sb = args.superbatch
+        if L0 > 450:
+            sb = min(sb, 2500 if L0 <= 800 else 1000)
         superbatches.append(paths[i : i + sb])
         i += sb
 
@@ -502,8 +540,7 @@ def main():
     n_post = max(2, args.workers - n_load)
     with ctx.Pool(n_load) as load_pool, ctx.Pool(n_post) as post_pool, ThreadPoolExecutor(max_workers=2) as coord:
         def load_sb(sb_paths):
-            raw = list(load_pool.imap(_load_one, sb_paths, chunksize=32))
-            return [x for x in raw if x is not None]
+            return list(load_pool.imap(_load_one, sb_paths, chunksize=32))
 
         def post_sb(ptasks):
             return list(post_pool.imap(_post_one, ptasks, chunksize=32))
@@ -519,7 +556,7 @@ def main():
                 fut_load = None
 
             t_g0 = time.perf_counter()
-            post_tasks = run_superbatch_gpu(net, feats, device)
+            post_tasks = run_superbatch_gpu(net, feats, device, get_cpu_model)
             if device.type == 'cuda': torch.cuda.synchronize()
             t_gpu_tot += time.perf_counter() - t_g0
 
